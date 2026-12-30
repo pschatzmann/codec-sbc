@@ -143,6 +143,70 @@ static void random_input(void)
 	}
 }
 
+#define SYNTHESIS_HASH 0x93f22edeu
+
+/* builds a frame with a valid CRC, given scale factors and random samples */
+static size_t craft_frame(uint8_t *f, int mode, int sb, int level)
+{
+	int subbands = sb ? 8 : 4, channels = mode ? 2 : 1;
+	int bitpool = 16 + rand() % (subbands * 16 - 15);
+	int bits = 16, i, n;
+	uint8_t crc = 0x0F;
+
+	fill_noise(f, 600);
+	f[0] = 0x9C;
+	f[1] = SBC_FREQ_44100 << 6 | SBC_BLK_4 << 4 | mode << 2 | (rand() & 1) << 1 | sb;
+	f[2] = bitpool;
+	n = 32 + (mode == SBC_MODE_JOINT_STEREO ? subbands : 0);
+	for (i = 0; i < subbands * channels; i++, n += 4) {
+		/* scale factors around the requested loudness */
+		int sf = level - rand() % 3;
+		int shift = n % 8 ? 0 : 4;
+		sf = sf < 0 ? 0 : sf;
+		f[n / 8] = (f[n / 8] & ~(0x0F << shift)) | sf << shift;
+	}
+	bits += n - 32;
+	for (i = 8; i < 24 + bits - 16; i++) {
+		int at = i < 24 ? i : i + 8; /* skip the CRC byte */
+		int bit = (f[at / 8] >> (7 - at % 8)) & 1, msb = crc >> 7;
+		crc <<= 1;
+		if (bit ^ msb)
+			crc ^= 0x1D;
+	}
+	f[3] = crc;
+	return 600;
+}
+
+/* Extreme subband data at every loudness, with quiet and loud frames mixed.
+ * The hash was recorded with all synthesis math done in 64 bits. */
+static void synthesis_limits(void)
+{
+	uint32_t h = 2166136261u;
+	int mode, sb, i;
+	size_t k;
+
+	for (mode = 0; mode < 4; mode++)
+		for (sb = 0; sb < 2; sb++) {
+			sbc_t dec;
+			int level = 0;
+			sbc_init(&dec, 0);
+			for (i = 0; i < 4000; i++) {
+				uint8_t f[600], pcm[512];
+				size_t n = 0, len;
+				if (rand() % 6 == 0)
+					level = rand() % 16;
+				len = craft_frame(f, mode, sb, level);
+				CHECK(sbc_decode(&dec, f, len, pcm, sizeof(pcm), &n) > 0,
+				      "mode=%d sb=%d i=%d", mode, sb, i);
+				for (k = 0; k < n; k++)
+					h = (h ^ pcm[k]) * 16777619u;
+			}
+			sbc_finish(&dec);
+		}
+	CHECK(h == SYNTHESIS_HASH, "hash is 0x%08x", (unsigned)h);
+}
+
 TEST_MAIN({ "parse", parse }, { "errors", errors },
 	  { "bad_first_frame", bad_first_frame }, { "truncated", truncated },
-	  { "short_output", short_output }, { "random_input", random_input })
+	  { "short_output", short_output }, { "random_input", random_input },
+	  { "synthesis_limits", synthesis_limits })

@@ -94,6 +94,8 @@ struct sbc_decoder_state {
 	int subbands;
 	int32_t V[2][170];
 	int offset[2][16];
+	/* blocks for which the history in V still holds large values */
+	int loud[2];
 };
 
 /*
@@ -543,6 +545,7 @@ static void sbc_decoder_init(struct sbc_decoder_state *state,
 	int i, ch;
 
 	memset(state->V, 0, sizeof(state->V));
+	memset(state->loud, 0, sizeof(state->loud));
 	state->subbands = frame->subbands;
 
 	for (ch = 0; ch < 2; ch++)
@@ -560,11 +563,66 @@ static SBC_ALWAYS_INLINE int16_t sbc_clip16(int32_t s)
 		return s;
 }
 
-/* The synthesis sums can exceed 32 bits, so accumulate them in 64 bits */
+/*
+ * The synthesis sums can exceed 32 bits, but only with loud signals, and
+ * 64 bit math is much slower on microcontrollers. So 32 bits are used
+ * whenever the input values prove that the sum fits.
+ */
 #define MUL64(a, b)		((int64_t) (a) * (b))
 #define MULA64(a, b, res)	(MUL64(a, b) + (res))
-#define SCALE4_SYNTH(src)	((int32_t) ((src) >> SCALE4_STAGED1_BITS))
-#define SCALE8_SYNTH(src)	((int32_t) ((src) >> SCALE8_STAGED1_BITS))
+
+/* No matrix coefficient exceeds 65536: the sum of the magnitudes of the
+ * subband samples of a block must stay below 2^31 / 65536 */
+#define SBC_MATRIX_LIMIT	32767
+/* Largest history value that cannot overflow the window sum:
+ * 2^31 / (largest sum of the ten window coefficients of one output) */
+#define SBC_WINDOW4_LIMIT	25331
+#define SBC_WINDOW8_LIMIT	25268
+
+#define SBC_MATRIX4(mula, mul, m, s) \
+	mula((m)[0], (s)[0], \
+	mula((m)[1], (s)[1], \
+	mula((m)[2], (s)[2], \
+	mul((m)[3], (s)[3]))))
+
+#define SBC_MATRIX8(mula, mul, m, s) \
+	mula((m)[0], (s)[0], \
+	mula((m)[1], (s)[1], \
+	mula((m)[2], (s)[2], \
+	mula((m)[3], (s)[3], \
+	mula((m)[4], (s)[4], \
+	mula((m)[5], (s)[5], \
+	mula((m)[6], (s)[6], \
+	mul((m)[7], (s)[7]))))))))
+
+#define SBC_WINDOW(mula, mul, v, m0, m1) \
+	mula((v)[vi + 0], (m0)[idx + 0], \
+	mula((v)[vk + 1], (m1)[idx + 0], \
+	mula((v)[vi + 2], (m0)[idx + 1], \
+	mula((v)[vk + 3], (m1)[idx + 1], \
+	mula((v)[vi + 4], (m0)[idx + 2], \
+	mula((v)[vk + 5], (m1)[idx + 2], \
+	mula((v)[vi + 6], (m0)[idx + 3], \
+	mula((v)[vk + 7], (m1)[idx + 3], \
+	mula((v)[vi + 8], (m0)[idx + 4], \
+	mul((v)[vk + 9], (m1)[idx + 4]))))))))))
+
+/* |x| or |x| - 1, without a branch */
+static SBC_ALWAYS_INLINE uint32_t sbc_magnitude(int32_t x)
+{
+	return (uint32_t) (x ^ ASR(x, 31));
+}
+
+static SBC_ALWAYS_INLINE int sbc_matrix_fits(const int32_t *s, int subbands)
+{
+	uint32_t sum = 0;
+	int sb;
+
+	for (sb = 0; sb < subbands; sb++)
+		sum += sbc_magnitude(s[sb]) + 1;
+
+	return sum <= SBC_MATRIX_LIMIT;
+}
 
 static inline void sbc_synthesize_four(struct sbc_decoder_state *state,
 				struct sbc_frame *frame, int ch, int blk)
@@ -572,6 +630,8 @@ static inline void sbc_synthesize_four(struct sbc_decoder_state *state,
 	int i, k, idx;
 	int32_t *v = state->V[ch];
 	int *offset = state->offset[ch];
+	const int32_t *s = frame->sb_sample[blk][ch];
+	uint32_t magnitude = 0;
 
 	for (i = 0; i < 8; i++) {
 		/* Shifting */
@@ -580,31 +640,50 @@ static inline void sbc_synthesize_four(struct sbc_decoder_state *state,
 			offset[i] = 79;
 			memcpy(v + 80, v, 9 * sizeof(*v));
 		}
-
-		/* Distribute the new matrix value to the shifted position */
-		v[offset[i]] = SCALE4_SYNTH(
-			MULA64(synmatrix4[i][0], frame->sb_sample[blk][ch][0],
-			MULA64(synmatrix4[i][1], frame->sb_sample[blk][ch][1],
-			MULA64(synmatrix4[i][2], frame->sb_sample[blk][ch][2],
-			MUL64(synmatrix4[i][3], frame->sb_sample[blk][ch][3])))));
 	}
 
-	/* Compute the samples */
-	for (idx = 0, i = 0; i < 4; i++, idx += 5) {
-		k = (i + 4) & 0xf;
+	/* Distribute the new matrix values to the shifted positions */
+	if (sbc_matrix_fits(s, 4)) {
+		for (i = 0; i < 8; i++) {
+			int32_t x = SCALE4_STAGED1(
+				SBC_MATRIX4(MULA, MUL, synmatrix4[i], s));
+			v[offset[i]] = x;
+			magnitude |= sbc_magnitude(x);
+		}
+	} else {
+		for (i = 0; i < 8; i++) {
+			int32_t x = (int32_t) (SBC_MATRIX4(MULA64, MUL64,
+				synmatrix4[i], s) >> SCALE4_STAGED1_BITS);
+			v[offset[i]] = x;
+			magnitude |= sbc_magnitude(x);
+		}
+	}
 
-		/* Store in output, Q0 */
-		frame->pcm_sample[ch][blk * 4 + i] = sbc_clip16(SCALE4_SYNTH(
-			MULA64(v[offset[i] + 0], sbc_proto_4_40m0[idx + 0],
-			MULA64(v[offset[k] + 1], sbc_proto_4_40m1[idx + 0],
-			MULA64(v[offset[i] + 2], sbc_proto_4_40m0[idx + 1],
-			MULA64(v[offset[k] + 3], sbc_proto_4_40m1[idx + 1],
-			MULA64(v[offset[i] + 4], sbc_proto_4_40m0[idx + 2],
-			MULA64(v[offset[k] + 5], sbc_proto_4_40m1[idx + 2],
-			MULA64(v[offset[i] + 6], sbc_proto_4_40m0[idx + 3],
-			MULA64(v[offset[k] + 7], sbc_proto_4_40m1[idx + 3],
-			MULA64(v[offset[i] + 8], sbc_proto_4_40m0[idx + 4],
-			MUL64( v[offset[k] + 9], sbc_proto_4_40m1[idx + 4]))))))))))));
+	/* an OR of magnitudes is never below the largest one */
+	if (magnitude > SBC_WINDOW4_LIMIT)
+		state->loud[ch] = 10; /* blocks kept in the history */
+
+	/* Compute the samples, output in Q0 */
+	if (state->loud[ch] == 0) {
+		for (idx = 0, i = 0; i < 4; i++, idx += 5) {
+			int vi = offset[i], vk;
+			k = (i + 4) & 0xf;
+			vk = offset[k];
+			frame->pcm_sample[ch][blk * 4 + i] = sbc_clip16(
+				SCALE4_STAGED1(SBC_WINDOW(MULA, MUL, v,
+					sbc_proto_4_40m0, sbc_proto_4_40m1)));
+		}
+	} else {
+		state->loud[ch]--;
+		for (idx = 0, i = 0; i < 4; i++, idx += 5) {
+			int vi = offset[i], vk;
+			k = (i + 4) & 0xf;
+			vk = offset[k];
+			frame->pcm_sample[ch][blk * 4 + i] = sbc_clip16(
+				(int32_t) (SBC_WINDOW(MULA64, MUL64, v,
+					sbc_proto_4_40m0, sbc_proto_4_40m1) >>
+					SCALE4_STAGED1_BITS));
+		}
 	}
 }
 
@@ -612,7 +691,10 @@ static inline void sbc_synthesize_eight(struct sbc_decoder_state *state,
 				struct sbc_frame *frame, int ch, int blk)
 {
 	int i, j, k, idx;
+	int32_t *v = state->V[ch];
 	int *offset = state->offset[ch];
+	const int32_t *s = frame->sb_sample[blk][ch];
+	uint32_t magnitude = 0;
 
 	for (i = 0; i < 16; i++) {
 		/* Shifting */
@@ -620,37 +702,52 @@ static inline void sbc_synthesize_eight(struct sbc_decoder_state *state,
 		if (offset[i] < 0) {
 			offset[i] = 159;
 			for (j = 0; j < 9; j++)
-				state->V[ch][j + 160] = state->V[ch][j];
+				v[j + 160] = v[j];
 		}
-
-		/* Distribute the new matrix value to the shifted position */
-		state->V[ch][offset[i]] = SCALE8_SYNTH(
-			MULA64(synmatrix8[i][0], frame->sb_sample[blk][ch][0],
-			MULA64(synmatrix8[i][1], frame->sb_sample[blk][ch][1],
-			MULA64(synmatrix8[i][2], frame->sb_sample[blk][ch][2],
-			MULA64(synmatrix8[i][3], frame->sb_sample[blk][ch][3],
-			MULA64(synmatrix8[i][4], frame->sb_sample[blk][ch][4],
-			MULA64(synmatrix8[i][5], frame->sb_sample[blk][ch][5],
-			MULA64(synmatrix8[i][6], frame->sb_sample[blk][ch][6],
-			MUL64( synmatrix8[i][7], frame->sb_sample[blk][ch][7])))))))));
 	}
 
-	/* Compute the samples */
-	for (idx = 0, i = 0; i < 8; i++, idx += 5) {
-		k = (i + 8) & 0xf;
+	/* Distribute the new matrix values to the shifted positions */
+	if (sbc_matrix_fits(s, 8)) {
+		for (i = 0; i < 16; i++) {
+			int32_t x = SCALE8_STAGED1(
+				SBC_MATRIX8(MULA, MUL, synmatrix8[i], s));
+			v[offset[i]] = x;
+			magnitude |= sbc_magnitude(x);
+		}
+	} else {
+		for (i = 0; i < 16; i++) {
+			int32_t x = (int32_t) (SBC_MATRIX8(MULA64, MUL64,
+				synmatrix8[i], s) >> SCALE8_STAGED1_BITS);
+			v[offset[i]] = x;
+			magnitude |= sbc_magnitude(x);
+		}
+	}
 
-		/* Store in output, Q0 */
-		frame->pcm_sample[ch][blk * 8 + i] = sbc_clip16(SCALE8_SYNTH(
-			MULA64(state->V[ch][offset[i] + 0], sbc_proto_8_80m0[idx + 0],
-			MULA64(state->V[ch][offset[k] + 1], sbc_proto_8_80m1[idx + 0],
-			MULA64(state->V[ch][offset[i] + 2], sbc_proto_8_80m0[idx + 1],
-			MULA64(state->V[ch][offset[k] + 3], sbc_proto_8_80m1[idx + 1],
-			MULA64(state->V[ch][offset[i] + 4], sbc_proto_8_80m0[idx + 2],
-			MULA64(state->V[ch][offset[k] + 5], sbc_proto_8_80m1[idx + 2],
-			MULA64(state->V[ch][offset[i] + 6], sbc_proto_8_80m0[idx + 3],
-			MULA64(state->V[ch][offset[k] + 7], sbc_proto_8_80m1[idx + 3],
-			MULA64(state->V[ch][offset[i] + 8], sbc_proto_8_80m0[idx + 4],
-			MUL64( state->V[ch][offset[k] + 9], sbc_proto_8_80m1[idx + 4]))))))))))));
+	/* an OR of magnitudes is never below the largest one */
+	if (magnitude > SBC_WINDOW8_LIMIT)
+		state->loud[ch] = 10; /* blocks kept in the history */
+
+	/* Compute the samples, output in Q0 */
+	if (state->loud[ch] == 0) {
+		for (idx = 0, i = 0; i < 8; i++, idx += 5) {
+			int vi = offset[i], vk;
+			k = (i + 8) & 0xf;
+			vk = offset[k];
+			frame->pcm_sample[ch][blk * 8 + i] = sbc_clip16(
+				SCALE8_STAGED1(SBC_WINDOW(MULA, MUL, v,
+					sbc_proto_8_80m0, sbc_proto_8_80m1)));
+		}
+	} else {
+		state->loud[ch]--;
+		for (idx = 0, i = 0; i < 8; i++, idx += 5) {
+			int vi = offset[i], vk;
+			k = (i + 8) & 0xf;
+			vk = offset[k];
+			frame->pcm_sample[ch][blk * 8 + i] = sbc_clip16(
+				(int32_t) (SBC_WINDOW(MULA64, MUL64, v,
+					sbc_proto_8_80m0, sbc_proto_8_80m1) >>
+					SCALE8_STAGED1_BITS));
+		}
 	}
 }
 
@@ -993,7 +1090,11 @@ ssize_t sbc_decode(sbc_t *sbc, const void *input, size_t input_len,
 
 		priv->frame.codesize = sbc_get_codesize(sbc);
 		priv->frame.length = framelen;
-	} else if (priv->frame.bitpool != sbc->bitpool) {
+	} else if (priv->dec_state.subbands != priv->frame.subbands) {
+		sbc_decoder_init(&priv->dec_state, &priv->frame);
+	}
+
+	if (priv->frame.bitpool != sbc->bitpool) {
 		priv->frame.length = framelen;
 		sbc->bitpool = priv->frame.bitpool;
 	}

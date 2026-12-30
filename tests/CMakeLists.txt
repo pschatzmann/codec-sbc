@@ -49,6 +49,6 @@ endfunction()
 
 sbc_test(api null_args defaults sizes duration lifecycle)
 sbc_test(encoder frame_length header crc buffers bitpool_change large_frames)
-sbc_test(decoder parse errors bad_first_frame truncated short_output random_input)
+sbc_test(decoder parse errors bad_first_frame truncated short_output random_input synthesis_limits)
 sbc_test(roundtrip all_configs full_scale quality endian stream)
 sbc_test(bitexact golden)
