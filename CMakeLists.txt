@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.16)
 if (DEFINED ESP_PLATFORM)
   # idf component
   idf_component_register(
-      SRCS src/sbc/sbc.c src/sbc/sbc_primitives.c
+      SRCS src/sbc/sbc.c src/sbc/sbc_primitives.c src/sbc/sbc_primitives_mmx.c
       INCLUDE_DIRS src
   )
 
@@ -30,6 +30,7 @@ else()
   add_library (arduino_libsbc
       "${PROJECT_SOURCE_DIR}/src/sbc/sbc.c"
       "${PROJECT_SOURCE_DIR}/src/sbc/sbc_primitives.c"
+      "${PROJECT_SOURCE_DIR}/src/sbc/sbc_primitives_mmx.c"
   )
 
   target_compile_options(arduino_libsbc PRIVATE  -Wdouble-promotion -Wno-ignored-attributes)

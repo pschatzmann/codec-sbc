@@ -19,6 +19,10 @@ git clone pschatzmann/codec-sbc.git
 ```
 This has the advantage that you can easily get the latest code updates by just executing the command ```git pull```
 
+## Examples
+
+[encode_decode](examples/encode_decode/encode_decode.ino) encodes a tone to SBC and decodes it again. In the Arduino IDE you find it under File > Examples.
+
 ## Documentation
 
 I recommend to use this library together with my [Arduino Audio Tools](https://github.com/pschatzmann/arduino-audio-tools). 
